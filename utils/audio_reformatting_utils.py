@@ -43,8 +43,13 @@ def find_all_files_and_apply_function(
         path_to_directory
     )  # turn to a path in case user passed a string
 
-    for file in path_to_directory.rglob("*" + file_extension):
+    files = sorted(path_to_directory.rglob("*" + file_extension))
+    num_of_files = len(files)
+
+
+    for i, file in enumerate(files):
         try:
+            print(f"Processing {file.name}, {i+1} of {num_of_files}")
             result = callback_func(file)
             results.append(result)
 

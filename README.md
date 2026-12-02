@@ -31,3 +31,9 @@ git push origin main
 
 ## Development tips
 If you make are updating a notebook, and also add/modify methods in the modules such as utils, you may need to restart the kernel and rerun the entire notebook because Jupyter keeps modules in memory and may not refresh otherwise
+
+Adding more packages
+```zsh
+pip install package_name
+pip freeze > requirements.txt
+```

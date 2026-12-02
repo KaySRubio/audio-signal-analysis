@@ -223,6 +223,76 @@ def get_voice_activity_timestamps(*, vad_output: np.ndarray, frame_shift: int, m
 # Function that takes in
 #  - vad_output as a List of 0's and 1's, where 0 = frame with silence and 1 = voice activity
 #  - frame_shift in ms
+#  - min_silence_duration, which is the minimum time of silence in ms that separates a group of sound
+#  - min_number_of_calls, which if set to 2 or 3, the sound doesn't count unless there's 2-3 which is useful
+#    for finding bat passes by cutting out single pulses that are more likely water or environ sounds
+# Returns periods of time with voice activity separated by silences longer than the min_silence_duration
+# Output format: [{'start': number, 'end': number}]
+def get_voice_activity_timestamps_with_min_calls(
+    *,
+    vad_output: np.ndarray,
+    frame_shift: int,
+    min_silence_duration: int = 1000,
+    min_number_of_calls: int = 1
+) -> list[Timestamp]:
+
+    min_silence_frames = int(min_silence_duration / frame_shift)
+
+    groups = []
+    start_idx = None
+    silence_counter = 0
+
+    for i, frame in enumerate(vad_output):
+        if frame == 1:
+            if start_idx is None:
+                start_idx = i
+            silence_counter = 0
+        else:
+            if start_idx is not None:
+                silence_counter += 1
+                if silence_counter >= min_silence_frames:
+                    end_idx = i - silence_counter
+
+                    # Extract the VAD segment for this group
+                    group = vad_output[start_idx:end_idx + 1]
+
+                    # Count distinct bursts (0-to-1 transitions)
+                    num_bursts = np.sum(
+                        (group[1:] == 1) & (group[:-1] == 0)
+                    ) + (group[0] == 1)
+
+                    if num_bursts >= min_number_of_calls:
+                        start_time = start_idx * frame_shift / 1000
+                        end_time = (end_idx + 1) * frame_shift / 1000
+
+                        groups.append({
+                            'start': round(start_time, 4),
+                            'end': round(end_time, 4)
+                        })
+
+                    start_idx = None
+                    silence_counter = 0
+
+    # Handle case where audio ends with voice activity
+    if start_idx is not None:
+        end_idx = len(vad_output) - 1
+        group = vad_output[start_idx:end_idx + 1]
+
+        num_bursts = np.sum(
+            (group[1:] == 1) & (group[:-1] == 0)
+        ) + (group[0] == 1)
+
+        if num_bursts >= min_number_of_calls:
+            groups.append({
+                'start': round(start_idx * frame_shift / 1000, 4),
+                'end': round((end_idx + 1) * frame_shift / 1000, 4)
+            })
+
+    return groups
+
+# Function that takes in
+#  - vad_output as a List of 0's and 1's, where 0 = frame with silence and 1 = voice activity
+#  - frame_shift in ms
 #  - min_silence_duration, which is the minimum time of silence in ms that will be included
 # Returns timestamps for silences longer than the min_silence_duration
 # Output format: [{'start': number, 'end': number}]
@@ -546,3 +616,76 @@ def show_array_info(data):
     print(f'max:            {all_numbers.max():.4f}')
     print(f'min:            {all_numbers.min():.4f}')
     print(f'mean (DC offset):      {all_numbers.mean():.6f}')
+
+'''
+Function that lowers volume gradually during a period of audio then raises it back up
+
+Example 1:
+import soundfile as sf
+audio, sr = sf.read(filepath, dtype="float32")
+audio = dip_volume(y, sr, 5.5, 6.5)
+filepath_modified_audio = "output.wav"
+sf.write(filepath_modified_audio, audio, sr)
+
+Example 2:
+import soundfile as sf
+ramp_s = 1.0 # higher ramp means more gradual fade in/out
+gain_db = -5 # a lower db means more extreme volume lowering, -20.0 db lowers volume a lot, -5.0 db only lowers volume a little
+audio, sr = sf.read(filepath, dtype="float32")
+audio = dip_volume(y, sr, 5.5, 6.5, ramp_s, gain_db)
+filepath_modified_audio = "output.wav"
+sf.write(filepath_modified_audio, audio, sr)
+'''
+def dip_volume(y, sr, start_s, end_s, gain_db=-20.0, ramp_s=0.08, start_low=False):
+    """Dip between start_s and end_s with raised-cosine ramps.
+    If start_low=True, the audio begins low at sample 0 and ramps up, finishing at end_s."""
+    low = 10 ** (gain_db / 20)
+    env = np.ones(len(y), dtype=np.float32)
+
+    i0 = int(start_s * sr)
+    i1 = min(int(end_s * sr), len(y))
+    n_ramp = min(int(ramp_s * sr), (i1 - i0) // 2 if not start_low else i1)
+    if n_ramp < 1:
+        return y
+
+    ramp = 0.5 - 0.5 * np.cos(np.linspace(0, np.pi, n_ramp, dtype=np.float32))  # 0 -> 1
+
+    if start_low:
+        env[:i1 - n_ramp] = low
+    else:
+        env[i0:i0 + n_ramp] = 1 - (1 - low) * ramp      # down
+        env[i0 + n_ramp:i1 - n_ramp] = low              # hold
+    env[i1 - n_ramp:i1] = low + (1 - low) * ramp        # up
+
+    return y * (env if y.ndim == 1 else env[:, None])
+
+'''
+Takes in an audio file and timestamps, and will dip the volume during all "silences" between the timestamps
+Example:
+filename = "171167544"
+input_filepath = f"../../data/audio/VCCA/sanity_check_file/{filename}.wav"
+output_filepath = f"../../data/audio/VCCA/sanity_check_file/{filename}_volume_dip.wav"
+timestamps = [{'start': 0.0, 'end': 11.632}, {'start': 12.592, 'end': 49.936}, {'start': 53.52, 'end': 59.762}]
+
+audio, sr = sf.read(input_filepath, dtype="float32")
+audio = dip_all_silences(audio, sr, timestamps)
+sf.write(output_filepath, audio, sr)
+audio_modified, _ = librosa.load(output_filepath, sr=sr)
+ipd.Audio(audio_modified, rate=sr)
+plot_waveform(audio_modified, 'Modified audio', sr)
+'''
+def dip_all_silences(y, sr, timestamps, gain_db=-20.0, ramp_s=0.08, lead_ramp_s=0.5, min_gap_s=0.0):
+    ts = sorted(timestamps, key=lambda t: t["start"])
+
+    # Leading silence: start low, rise to full volume at the first speech start
+    if ts and ts[0]["start"] > 0.0:
+        y = dip_volume(y, sr, 0.0, ts[0]["start"], gain_db,
+                             ramp_s=min(lead_ramp_s, ts[0]["start"]), start_low=True)
+
+    # Gaps between consecutive speech segments
+    for prev, nxt in zip(ts, ts[1:]):
+        if nxt["start"] - prev["end"] > min_gap_s:
+            y = dip_volume(y, sr, prev["end"], nxt["start"], gain_db, ramp_s)
+
+    return y
+
